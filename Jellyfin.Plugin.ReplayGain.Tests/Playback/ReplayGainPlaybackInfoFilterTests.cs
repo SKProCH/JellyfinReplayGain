@@ -1,6 +1,15 @@
 using Jellyfin.Plugin.ReplayGain.Loudness;
 using Jellyfin.Plugin.ReplayGain.Loudnorm;
+using Jellyfin.Data.Enums;
 using MediaBrowser.Common.Configuration;
+using MediaBrowser.Model.Dlna;
+using MediaBrowser.Controller.Library;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Abstractions;
+using Microsoft.AspNetCore.Mvc.Controllers;
+using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.AspNetCore.Routing;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -51,12 +60,130 @@ public sealed class ReplayGainPlaybackInfoFilterTests
         source.SupportsTranscoding.Should().BeTrue();
     }
 
+    [Fact]
+    public void ForceDirectPlayOff_SetsQueryArgumentWhenClientDidNotSendIt()
+    {
+        var arguments = new Dictionary<string, object?>();
+
+        ReplayGainPlaybackInfoFilter.ForceDirectPlayOff(arguments, null, hasQueryArgument: true);
+
+        arguments.Should().ContainKey(ReplayGainPlaybackInfoFilter.EnableDirectPlayArgument)
+            .WhoseValue.Should().Be(false);
+    }
+
+    [Fact]
+    public void ForceDirectPlayOff_OverridesClientRequestAndBody()
+    {
+        var dto = new FakePlaybackInfoDto { EnableDirectPlay = true };
+        var arguments = new Dictionary<string, object?> {
+            [ReplayGainPlaybackInfoFilter.EnableDirectPlayArgument] = true
+        };
+
+        ReplayGainPlaybackInfoFilter.ForceDirectPlayOff(arguments, dto, hasQueryArgument: true);
+
+        arguments[ReplayGainPlaybackInfoFilter.EnableDirectPlayArgument].Should().Be(false);
+        dto.EnableDirectPlay.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("MediaInfo", "GetPostedPlaybackInfo", true)]
+    [InlineData("MediaInfo", "GetPlaybackInfo", false)]
+    [InlineData("Videos", "GetPostedPlaybackInfo", false)]
+    public void IsPostedPlaybackInfo_MatchesOnlyThePostedPlaybackInfoAction(string controller, string action, bool expected)
+    {
+        var descriptor = new ControllerActionDescriptor {
+            ControllerName = controller,
+            ActionName = action,
+            Parameters = [new ParameterDescriptor { Name = ReplayGainPlaybackInfoFilter.EnableDirectPlayArgument, ParameterType = typeof(bool?) }]
+        };
+        var actionContext = new ActionContext(new DefaultHttpContext(), new RouteData(), descriptor);
+        var context = new ActionExecutingContext(actionContext, [], new Dictionary<string, object?>(), new object());
+
+        ReplayGainPlaybackInfoFilter.IsPostedPlaybackInfo(context).Should().Be(expected);
+    }
+
+    [Fact]
+    public void ForceDirectPlayOff_WithoutQueryParameter_OnlyUpdatesBody()
+    {
+        var dto = new FakePlaybackInfoDto();
+        var arguments = new Dictionary<string, object?>();
+
+        ReplayGainPlaybackInfoFilter.ForceDirectPlayOff(arguments, dto, hasQueryArgument: false);
+
+        arguments.Should().BeEmpty();
+        dto.EnableDirectPlay.Should().BeFalse();
+    }
+
+    [Fact]
+    public void GetSkipReason_WhenServerCanTranscode_AllowsDisablingDirectPlay()
+    {
+        ReplayGainPlaybackInfoFilter.GetSkipReason(CreateRequest(), CreateAudioSource(), MediaType.Video)
+            .Should().BeNull();
+    }
+
+    [Fact]
+    public void GetSkipReason_WhenClientDisabledTranscoding_KeepsDirectPlay()
+    {
+        var request = CreateRequest() with { EnableTranscoding = false };
+
+        ReplayGainPlaybackInfoFilter.GetSkipReason(request, CreateAudioSource(), MediaType.Video)
+            .Should().NotBeNull();
+    }
+
+    [Fact]
+    public void GetSkipReason_WhenUserMayNotTranscode_KeepsDirectPlay()
+    {
+        var source = CreateAudioSource();
+        source.SupportsTranscoding = false;
+
+        ReplayGainPlaybackInfoFilter.GetSkipReason(CreateRequest(), source, MediaType.Video)
+            .Should().NotBeNull();
+    }
+
+    [Fact]
+    public void GetSkipReason_WhenProfileCannotTranscodeThisMediaType_KeepsDirectPlay()
+    {
+        ReplayGainPlaybackInfoFilter.GetSkipReason(CreateRequest(), CreateAudioSource(), MediaType.Audio)
+            .Should().NotBeNull();
+    }
+
+    [Fact]
+    public void GetSkipReason_WhenRequestHasNoDeviceProfile_KeepsDirectPlay()
+    {
+        var request = CreateRequest() with { Profile = null };
+
+        ReplayGainPlaybackInfoFilter.GetSkipReason(request, CreateAudioSource(), MediaType.Video)
+            .Should().NotBeNull();
+    }
+
+    [Fact]
+    public void GetSkipReason_WhenClientAlreadyDisabledDirectPlay_LeavesRequestAlone()
+    {
+        var request = CreateRequest() with { EnableDirectPlay = false };
+
+        ReplayGainPlaybackInfoFilter.GetSkipReason(request, CreateAudioSource(), MediaType.Video)
+            .Should().NotBeNull();
+    }
+
+    private static ReplayGainPlaybackInfoFilter.PlaybackInfoRequest CreateRequest()
+    {
+        return new ReplayGainPlaybackInfoFilter.PlaybackInfoRequest(
+            EnableDirectPlay: null,
+            EnableTranscoding: null,
+            Profile: new DeviceProfile {
+                TranscodingProfiles = [new TranscodingProfile { Type = DlnaProfileType.Video, Container = "ts" }]
+            });
+    }
+
     private static ReplayGainPlaybackInfoFilter CreateFilter()
     {
         var applicationPaths = new Mock<IApplicationPaths>();
         applicationPaths.Setup(paths => paths.DataPath).Returns(Path.GetTempPath());
         return new ReplayGainPlaybackInfoFilter(
             new LoudnessCacheStore(applicationPaths.Object, NullLogger<LoudnessCacheStore>.Instance),
+            Mock.Of<ILibraryManager>(),
+            Mock.Of<IMediaSourceManager>(),
+            Mock.Of<IUserManager>(),
             NullLogger<ReplayGainPlaybackInfoFilter>.Instance);
     }
 
@@ -68,5 +195,10 @@ public sealed class ReplayGainPlaybackInfoFilterTests
             SupportsTranscoding = true,
             MediaStreams = [new MediaStream { Type = MediaStreamType.Audio, Index = 0 }]
         };
+    }
+
+    private sealed class FakePlaybackInfoDto
+    {
+        public bool? EnableDirectPlay { get; set; }
     }
 }

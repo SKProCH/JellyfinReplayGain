@@ -1,10 +1,15 @@
+using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.ReplayGain.Loudness;
 using Jellyfin.Plugin.ReplayGain.Loudnorm;
 using Jellyfin.Plugin.ReplayGain.Loudness.Models;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Dlna;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.MediaInfo;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.Extensions.Logging;
 
@@ -12,10 +17,39 @@ namespace Jellyfin.Plugin.ReplayGain;
 
 public sealed class ReplayGainPlaybackInfoFilter(
     LoudnessCacheStore loudnessCache,
+    ILibraryManager libraryManager,
+    IMediaSourceManager mediaSourceManager,
+    IUserManager userManager,
     ILogger<ReplayGainPlaybackInfoFilter> logger) : IAsyncActionFilter {
+    // Names of the GetPostedPlaybackInfo action and its parameters in Jellyfin.Api's MediaInfoController.
+    internal const string EnableDirectPlayArgument = "enableDirectPlay";
+    private const string EnableDirectStreamArgument = "enableDirectStream";
+    private const string EnableTranscodingArgument = "enableTranscoding";
+    private const string PlaybackInfoDtoArgument = "playbackInfoDto";
+    private const string AudioStreamIndexArgument = "audioStreamIndex";
+    private const string MediaSourceIdArgument = "mediaSourceId";
+    private const string UserIdArgument = "userId";
+    private const string PlaybackInfoController = "MediaInfo";
+    private const string PostedPlaybackInfoAction = "GetPostedPlaybackInfo";
+    private const string UserIdClaimType = "Jellyfin-UserId";
+
     public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next) {
+        // Disabling direct play has to happen before the server builds the stream info. If it is only flipped on the
+        // response, the server has already planned direct play and returns a source that claims direct stream support
+        // without a TranscodingUrl, so clients fall back to a progressive stream that ignores the selected audio track
+        // and start position and cannot be seeked.
+        var decidedBeforeExecution = false;
+        if (ReplayGainPlugin.IsEnabled && IsPostedPlaybackInfo(context)) {
+            try {
+                decidedBeforeExecution = DecideBeforeExecution(context);
+            } catch (Exception ex) {
+                logger.LogWarning(ex, "ReplayGain could not evaluate the PlaybackInfo request before execution");
+            }
+        }
+
         var executedContext = await next().ConfigureAwait(false);
-        if (!ReplayGainPlugin.IsEnabled || !TryGetPlaybackInfo(executedContext.Result, out var playbackInfo)) {
+        if (decidedBeforeExecution || !ReplayGainPlugin.IsEnabled ||
+            !TryGetPlaybackInfo(executedContext.Result, out var playbackInfo)) {
             return;
         }
 
@@ -23,6 +57,7 @@ public sealed class ReplayGainPlaybackInfoFilter(
             return;
         }
 
+        // Fallback for requests that could not be decided up front (GET PlaybackInfo, no posted device profile, ...).
         foreach (var mediaSource in playbackInfo.MediaSources) {
             if (!mediaSource.SupportsDirectPlay) {
                 logger.LogDebug(
@@ -38,7 +73,7 @@ public sealed class ReplayGainPlaybackInfoFilter(
                 continue;
             }
 
-            if (!RequiresNormalization(mediaSource, out var reason)) {
+            if (!RequiresNormalization(mediaSource, null, out var reason)) {
                 logger.LogDebug(
                     "ReplayGain matched PlaybackInfo for item {ItemId}, source {SourceId}, but did not change it: {Reason}",
                     itemId, mediaSource.Id, reason);
@@ -52,11 +87,150 @@ public sealed class ReplayGainPlaybackInfoFilter(
         }
     }
 
-    internal bool RequiresNormalization(MediaSourceInfo mediaSource) {
-        return RequiresNormalization(mediaSource, out _);
+    /// <summary>
+    /// Evaluates a posted PlaybackInfo request before the server builds its stream info and, when the selected audio
+    /// stream needs loudness adjustment, makes the server build the response as if the client sent enableDirectPlay=false.
+    /// </summary>
+    /// <returns>true if the request was fully evaluated and the response-side fallback must not run.</returns>
+    private bool DecideBeforeExecution(ActionExecutingContext context) {
+        var arguments = context.ActionArguments;
+        // PlaybackInfoDto lives in Jellyfin.Api, which plugins cannot reference, so its fields are read by name.
+        var dto = arguments.TryGetValue(PlaybackInfoDtoArgument, out var dtoValue) ? dtoValue : null;
+        var request = new PlaybackInfoRequest(
+            GetArgument<bool?>(arguments, EnableDirectPlayArgument) ?? GetBodyValue<bool?>(dto, "EnableDirectPlay"),
+            GetArgument<bool?>(arguments, EnableTranscodingArgument) ?? GetBodyValue<bool?>(dto, "EnableTranscoding"),
+            GetBodyValue<DeviceProfile>(dto, "DeviceProfile"));
+
+        if (!Guid.TryParse(Convert.ToString(context.RouteData.Values["itemId"]), out var itemId)) {
+            return false;
+        }
+
+        var userId = GetArgument<Guid?>(arguments, UserIdArgument) ?? GetBodyValue<Guid?>(dto, "UserId") ??
+                     GetClaimUserId(context);
+        var user = userId is { } id && id != Guid.Empty ? userManager.GetUserById(id) : null;
+        if (libraryManager.GetItemById<BaseItem>(itemId, user) is not IHasMediaSources item) {
+            return false;
+        }
+
+        var mediaSourceId = GetArgument<string>(arguments, MediaSourceIdArgument) ?? GetBodyValue<string>(dto, "MediaSourceId");
+        var audioStreamIndex = GetArgument<int?>(arguments, AudioStreamIndexArgument) ?? GetBodyValue<int?>(dto, "AudioStreamIndex");
+        var sources = mediaSourceManager.GetStaticMediaSources((BaseItem)item, false, user)
+            .Where(source => string.IsNullOrEmpty(mediaSourceId) ||
+                             string.Equals(source.Id, mediaSourceId, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        if (sources.Length == 0) {
+            return false;
+        }
+
+        var mediaType = ((BaseItem)item).MediaType;
+        foreach (var source in sources) {
+            var skipReason = GetSkipReason(request, source, mediaType);
+            if (skipReason is not null) {
+                // Leave the request untouched and let the response-side fallback decide, as before.
+                logger.LogDebug(
+                    "ReplayGain did not change the PlaybackInfo request for item {ItemId}, source {SourceId}: {Reason}",
+                    itemId, source.Id, skipReason);
+                return false;
+            }
+        }
+
+        // Only the first source can be selected without a media source id; clients play that one.
+        var selected = sources[0];
+        if (!RequiresNormalization(selected, audioStreamIndex, out var reason)) {
+            logger.LogDebug(
+                "ReplayGain left direct play enabled for item {ItemId}, source {SourceId}: {Reason}",
+                itemId, selected.Id, reason);
+            return true;
+        }
+
+        ForceDirectPlayOff(arguments, dto, context.ActionDescriptor.Parameters.Any(
+            parameter => parameter.Name == EnableDirectPlayArgument));
+        logger.LogInformation(
+            "ReplayGain requested PlaybackInfo without direct play for item {ItemId}, source {SourceId}, path {Path} to allow loudness adjustment",
+            itemId, selected.Id, selected.Path);
+        return true;
     }
 
-    private bool RequiresNormalization(MediaSourceInfo mediaSource, out string reason) {
+    internal sealed record PlaybackInfoRequest(bool? EnableDirectPlay, bool? EnableTranscoding, DeviceProfile? Profile);
+
+    /// <summary>
+    /// Returns why direct play must not be disabled up front, or null if it may be. Disabling direct play is only safe
+    /// when the server can produce a transcoding URL instead; otherwise the source could end up with no playable method.
+    /// </summary>
+    internal static string? GetSkipReason(PlaybackInfoRequest request, MediaSourceInfo source, MediaType mediaType) {
+        if (request.EnableDirectPlay == false) {
+            return "the client already disabled direct play";
+        }
+
+        if (request.EnableTranscoding == false) {
+            return "the client disabled transcoding";
+        }
+
+        if (!source.SupportsTranscoding) {
+            return "transcoding is not allowed for this user or source";
+        }
+
+        if (request.Profile is null) {
+            return "the request has no device profile";
+        }
+
+        var profileType = mediaType switch {
+            MediaType.Video => DlnaProfileType.Video,
+            MediaType.Audio => DlnaProfileType.Audio,
+            _ => (DlnaProfileType?)null
+        };
+        if (profileType is null) {
+            return $"media type {mediaType} is not handled";
+        }
+
+        if (!request.Profile.TranscodingProfiles.Any(profile => profile.Type == profileType)) {
+            return $"the device profile has no {profileType} transcoding profile";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Makes the PlaybackInfo action build its response as if the client had sent enableDirectPlay=false.
+    /// The query argument takes precedence over the body in MediaInfoController; the body is updated as well so this
+    /// keeps working if the obsolete query parameters are removed.
+    /// </summary>
+    internal static void ForceDirectPlayOff(IDictionary<string, object?> arguments, object? dto, bool hasQueryArgument) {
+        if (hasQueryArgument) {
+            arguments[EnableDirectPlayArgument] = false;
+        }
+
+        var property = dto?.GetType().GetProperty("EnableDirectPlay");
+        if (property is not null && property.CanWrite) {
+            property.SetValue(dto, false);
+        }
+    }
+
+    internal static bool IsPostedPlaybackInfo(ActionExecutingContext context) {
+        return context.ActionDescriptor is ControllerActionDescriptor {
+            ControllerName: PlaybackInfoController,
+            ActionName: PostedPlaybackInfoAction
+        };
+    }
+
+    private static Guid? GetClaimUserId(ActionExecutingContext context) {
+        var value = context.HttpContext.User.FindFirst(UserIdClaimType)?.Value;
+        return Guid.TryParse(value, out var userId) ? userId : null;
+    }
+
+    private static T? GetArgument<T>(IDictionary<string, object?> arguments, string name) {
+        return arguments.TryGetValue(name, out var value) && value is T typed ? typed : default;
+    }
+
+    private static T? GetBodyValue<T>(object? dto, string propertyName) {
+        return dto?.GetType().GetProperty(propertyName)?.GetValue(dto) is T typed ? typed : default;
+    }
+
+    internal bool RequiresNormalization(MediaSourceInfo mediaSource) {
+        return RequiresNormalization(mediaSource, null, out _);
+    }
+
+    private bool RequiresNormalization(MediaSourceInfo mediaSource, int? audioStreamIndex, out string reason) {
         if (mediaSource.MediaStreams.All(stream => stream.Type != MediaStreamType.Audio)) {
             reason = "the source has no audio stream";
             return false;
@@ -84,7 +258,7 @@ public sealed class ReplayGainPlaybackInfoFilter(
             return false;
         }
 
-        var selectedIndex = mediaSource.DefaultAudioStreamIndex ?? signatures.FirstOrDefault()?.Index;
+        var selectedIndex = audioStreamIndex ?? mediaSource.DefaultAudioStreamIndex ?? signatures.FirstOrDefault()?.Index;
         var stream = selectedIndex.HasValue
             ? result.Streams.FirstOrDefault(value => value.StreamIndex == selectedIndex.Value)
             : null;
