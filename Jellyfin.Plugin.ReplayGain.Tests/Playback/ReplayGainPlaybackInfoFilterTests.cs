@@ -189,6 +189,22 @@ public sealed class ReplayGainPlaybackInfoFilterTests
             .Should().NotBeNull();
     }
 
+    [Theory]
+    [InlineData(EncodingContext.Static, "ts", false)]
+    [InlineData(EncodingContext.Streaming, "mp4", true)]
+    public void GetSkipReason_WhenPlaybackPlannerCannotUseProfile_KeepsDirectPlay(
+        EncodingContext encodingContext, string container, bool useMostCompatibleProfile)
+    {
+        var request = CreateRequest();
+        var profile = request.Profile!.TranscodingProfiles[0];
+        profile.Context = encodingContext;
+        profile.Container = container;
+        var source = CreateAudioSource();
+        source.UseMostCompatibleTranscodingProfile = useMostCompatibleProfile;
+
+        ReplayGainPlaybackInfoFilter.GetSkipReason(request, source, MediaType.Video).Should().NotBeNull();
+    }
+
     [Fact]
     public void GetSkipReason_WhenRequestHasNoDeviceProfile_KeepsDirectPlay()
     {

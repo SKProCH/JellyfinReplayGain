@@ -126,11 +126,13 @@ public sealed class ReplayGainPlaybackInfoFilter(
         foreach (var source in sources) {
             var skipReason = GetSkipReason(request, source, mediaType);
             if (skipReason is not null) {
-                // Leave the request untouched and let the response-side fallback decide, as before.
                 logger.LogDebug(
                     "ReplayGain did not change the PlaybackInfo request for item {ItemId}, source {SourceId}: {Reason}",
                     itemId, source.Id, skipReason);
-                return false;
+                // A missing profile may be resolved by the controller. A known incompatibility must not
+                // allow the fallback to remove direct play after planning either.
+                return request.Profile is not null || request.EnableDirectPlay == false ||
+                       request.EnableTranscoding == false || !source.SupportsTranscoding;
             }
         }
 
@@ -183,8 +185,11 @@ public sealed class ReplayGainPlaybackInfoFilter(
             return $"media type {mediaType} is not handled";
         }
 
-        if (!request.Profile.TranscodingProfiles.Any(profile => profile.Type == profileType)) {
-            return $"the device profile has no {profileType} transcoding profile";
+        if (!request.Profile.TranscodingProfiles.Any(profile =>
+                profile.Type == profileType && profile.Context == EncodingContext.Streaming &&
+                (profileType != DlnaProfileType.Video || !source.UseMostCompatibleTranscodingProfile ||
+                 string.Equals(profile.Container, "ts", StringComparison.OrdinalIgnoreCase)))) {
+            return $"the device profile has no compatible streaming {profileType} transcoding profile";
         }
 
         return null;
