@@ -71,9 +71,10 @@ public sealed class ReplayGainPlaybackInfoFilterTests
     {
         var arguments = new Dictionary<string, object?>();
 
-        ReplayGainPlaybackInfoFilter.ForceDirectPlayOff(arguments, null, hasQueryArgument: true);
+        var body = PlaybackInfoBody.GetPosted(CreatePostedContext(arguments))!.Value;
+        body.DisableDirectPlay();
 
-        arguments.Should().ContainKey(ReplayGainPlaybackInfoFilter.EnableDirectPlayArgument)
+        arguments.Should().ContainKey("enableDirectPlay")
             .WhoseValue.Should().Be(false);
     }
 
@@ -82,12 +83,14 @@ public sealed class ReplayGainPlaybackInfoFilterTests
     {
         var dto = new FakePlaybackInfoDto { EnableDirectPlay = true };
         var arguments = new Dictionary<string, object?> {
-            [ReplayGainPlaybackInfoFilter.EnableDirectPlayArgument] = true
+            ["enableDirectPlay"] = true,
+            ["playbackInfoDto"] = dto
         };
 
-        ReplayGainPlaybackInfoFilter.ForceDirectPlayOff(arguments, dto, hasQueryArgument: true);
+        var body = PlaybackInfoBody.GetPosted(CreatePostedContext(arguments))!.Value;
+        body.DisableDirectPlay();
 
-        arguments[ReplayGainPlaybackInfoFilter.EnableDirectPlayArgument].Should().Be(false);
+        arguments["enableDirectPlay"].Should().Be(false);
         dto.EnableDirectPlay.Should().BeFalse();
     }
 
@@ -95,17 +98,17 @@ public sealed class ReplayGainPlaybackInfoFilterTests
     [InlineData("MediaInfo", "GetPostedPlaybackInfo", true)]
     [InlineData("MediaInfo", "GetPlaybackInfo", false)]
     [InlineData("Videos", "GetPostedPlaybackInfo", false)]
-    public void IsPostedPlaybackInfo_MatchesOnlyThePostedPlaybackInfoAction(string controller, string action, bool expected)
+    public void GetPosted_OnlyBindsThePostedPlaybackInfoAction(string controller, string action, bool expected)
     {
         var descriptor = new ControllerActionDescriptor {
             ControllerName = controller,
-            ActionName = action,
-            Parameters = [new ParameterDescriptor { Name = ReplayGainPlaybackInfoFilter.EnableDirectPlayArgument, ParameterType = typeof(bool?) }]
+            ActionName = action
         };
         var actionContext = new ActionContext(new DefaultHttpContext(), new RouteData(), descriptor);
-        var context = new ActionExecutingContext(actionContext, [], new Dictionary<string, object?>(), new object());
+        var arguments = new Dictionary<string, object?> { ["playbackInfoDto"] = new FakePlaybackInfoDto { AudioStreamIndex = 3 } };
+        var context = new ActionExecutingContext(actionContext, [], arguments, new object());
 
-        ReplayGainPlaybackInfoFilter.IsPostedPlaybackInfo(context).Should().Be(expected);
+        (PlaybackInfoBody.GetPosted(context)?.AudioStreamIndex).Should().Be(expected ? 3 : (int?)null);
     }
 
     [Theory]
@@ -114,15 +117,17 @@ public sealed class ReplayGainPlaybackInfoFilterTests
     public void GetPlaybackUserId_WhenQueryOrBodyIdIsEmpty_UsesAuthenticatedUser(bool fromQuery)
     {
         var authenticatedUserId = Guid.NewGuid();
-        var arguments = new Dictionary<string, object?>();
-        var dto = new FakePlaybackInfoDto { UserId = fromQuery ? Guid.NewGuid() : Guid.Empty };
+        var arguments = new Dictionary<string, object?> {
+            ["playbackInfoDto"] = new FakePlaybackInfoDto { UserId = fromQuery ? Guid.NewGuid() : Guid.Empty }
+        };
         if (fromQuery) {
             arguments["userId"] = Guid.Empty;
         }
 
-        var context = CreateUserContext(authenticatedUserId, arguments, isAdministrator: true);
+        var context = CreatePostedContext(arguments, authenticatedUserId: authenticatedUserId, isAdministrator: true);
+        var body = PlaybackInfoBody.GetPosted(context)!.Value;
 
-        ReplayGainPlaybackInfoFilter.GetPlaybackUserId(context, dto).Should().Be(authenticatedUserId);
+        ReplayGainPlaybackInfoFilter.GetPlaybackUserId(context, body.UserId).Should().Be(authenticatedUserId);
     }
 
     [Theory]
@@ -131,21 +136,27 @@ public sealed class ReplayGainPlaybackInfoFilterTests
     public void GetPlaybackUserId_WhenRequestTargetsAnotherUser_RequiresAdministrator(bool isAdministrator)
     {
         var dto = new FakePlaybackInfoDto { UserId = Guid.NewGuid() };
-        var context = CreateUserContext(Guid.NewGuid(), new Dictionary<string, object?>(), isAdministrator);
+        var context = CreatePostedContext(new Dictionary<string, object?> { ["playbackInfoDto"] = dto }, isAdministrator: isAdministrator);
+        var body = PlaybackInfoBody.GetPosted(context)!.Value;
 
-        ReplayGainPlaybackInfoFilter.GetPlaybackUserId(context, dto).Should().Be(isAdministrator ? dto.UserId : null);
+        ReplayGainPlaybackInfoFilter.GetPlaybackUserId(context, body.UserId).Should().Be(isAdministrator ? dto.UserId : null);
     }
 
-    private static ActionExecutingContext CreateUserContext(
-        Guid authenticatedUserId, Dictionary<string, object?> arguments, bool isAdministrator)
+    private static ActionExecutingContext CreatePostedContext(
+        Dictionary<string, object?> arguments, bool hasQueryParameter = true, Guid? authenticatedUserId = null, bool isAdministrator = false)
     {
-        var claims = new List<Claim> { new("Jellyfin-UserId", authenticatedUserId.ToString()) };
+        var claims = new List<Claim> { new("Jellyfin-UserId", (authenticatedUserId ?? Guid.NewGuid()).ToString()) };
         if (isAdministrator) {
             claims.Add(new Claim(ClaimTypes.Role, "Administrator"));
         }
 
         var httpContext = new DefaultHttpContext { User = new ClaimsPrincipal(new ClaimsIdentity(claims, "test")) };
-        var actionContext = new ActionContext(httpContext, new RouteData(), new ControllerActionDescriptor());
+        var descriptor = new ControllerActionDescriptor {
+            ControllerName = "MediaInfo",
+            ActionName = "GetPostedPlaybackInfo",
+            Parameters = hasQueryParameter ? [new ParameterDescriptor { Name = "enableDirectPlay", ParameterType = typeof(bool?) }] : []
+        };
+        var actionContext = new ActionContext(httpContext, new RouteData(), descriptor);
         return new ActionExecutingContext(actionContext, [], arguments, new object());
     }
 
@@ -153,28 +164,20 @@ public sealed class ReplayGainPlaybackInfoFilterTests
     public void ForceDirectPlayOff_WithoutQueryParameter_OnlyUpdatesBody()
     {
         var dto = new FakePlaybackInfoDto();
-        var arguments = new Dictionary<string, object?>();
+        var arguments = new Dictionary<string, object?> { ["playbackInfoDto"] = dto };
 
-        ReplayGainPlaybackInfoFilter.ForceDirectPlayOff(arguments, dto, hasQueryArgument: false);
+        var body = PlaybackInfoBody.GetPosted(CreatePostedContext(arguments, hasQueryParameter: false))!.Value;
+        body.DisableDirectPlay();
 
-        arguments.Should().BeEmpty();
+        arguments.Should().NotContainKey("enableDirectPlay");
         dto.EnableDirectPlay.Should().BeFalse();
     }
 
     [Fact]
     public void GetSkipReason_WhenServerCanTranscode_AllowsDisablingDirectPlay()
     {
-        ReplayGainPlaybackInfoFilter.GetSkipReason(CreateRequest(), CreateAudioSource(), MediaType.Video)
+        ReplayGainPlaybackInfoFilter.GetSkipReason(CreateProfile(), CreateAudioSource(), MediaType.Video)
             .Should().BeNull();
-    }
-
-    [Fact]
-    public void GetSkipReason_WhenClientDisabledTranscoding_KeepsDirectPlay()
-    {
-        var request = CreateRequest() with { EnableTranscoding = false };
-
-        ReplayGainPlaybackInfoFilter.GetSkipReason(request, CreateAudioSource(), MediaType.Video)
-            .Should().NotBeNull();
     }
 
     [Fact]
@@ -183,14 +186,14 @@ public sealed class ReplayGainPlaybackInfoFilterTests
         var source = CreateAudioSource();
         source.SupportsTranscoding = false;
 
-        ReplayGainPlaybackInfoFilter.GetSkipReason(CreateRequest(), source, MediaType.Video)
+        ReplayGainPlaybackInfoFilter.GetSkipReason(CreateProfile(), source, MediaType.Video)
             .Should().NotBeNull();
     }
 
     [Fact]
     public void GetSkipReason_WhenProfileCannotTranscodeThisMediaType_KeepsDirectPlay()
     {
-        ReplayGainPlaybackInfoFilter.GetSkipReason(CreateRequest(), CreateAudioSource(), MediaType.Audio)
+        ReplayGainPlaybackInfoFilter.GetSkipReason(CreateProfile(), CreateAudioSource(), MediaType.Audio)
             .Should().NotBeNull();
     }
 
@@ -200,32 +203,13 @@ public sealed class ReplayGainPlaybackInfoFilterTests
     public void GetSkipReason_WhenPlaybackPlannerCannotUseProfile_KeepsDirectPlay(
         EncodingContext encodingContext, string container, bool useMostCompatibleProfile)
     {
-        var request = CreateRequest();
-        var profile = request.Profile!.TranscodingProfiles[0];
-        profile.Context = encodingContext;
-        profile.Container = container;
+        var profile = CreateProfile();
+        profile.TranscodingProfiles[0].Context = encodingContext;
+        profile.TranscodingProfiles[0].Container = container;
         var source = CreateAudioSource();
         source.UseMostCompatibleTranscodingProfile = useMostCompatibleProfile;
 
-        ReplayGainPlaybackInfoFilter.GetSkipReason(request, source, MediaType.Video).Should().NotBeNull();
-    }
-
-    [Fact]
-    public void GetSkipReason_WhenRequestHasNoDeviceProfile_KeepsDirectPlay()
-    {
-        var request = CreateRequest() with { Profile = null };
-
-        ReplayGainPlaybackInfoFilter.GetSkipReason(request, CreateAudioSource(), MediaType.Video)
-            .Should().NotBeNull();
-    }
-
-    [Fact]
-    public void GetSkipReason_WhenClientAlreadyDisabledDirectPlay_LeavesRequestAlone()
-    {
-        var request = CreateRequest() with { EnableDirectPlay = false };
-
-        ReplayGainPlaybackInfoFilter.GetSkipReason(request, CreateAudioSource(), MediaType.Video)
-            .Should().NotBeNull();
+        ReplayGainPlaybackInfoFilter.GetSkipReason(profile, source, MediaType.Video).Should().NotBeNull();
     }
 
     [Fact]
@@ -285,14 +269,29 @@ public sealed class ReplayGainPlaybackInfoFilterTests
         enableDirectPlay.Should().BeFalse();
     }
 
-    private static ReplayGainPlaybackInfoFilter.PlaybackInfoRequest CreateRequest()
+    [Theory]
+    [InlineData(null, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, true)]
+    public async Task PlaybackInfo_UsesExplicitQueryTranscodingFlagBeforeTheBody(
+        bool? queryFlag, bool bodyFlag, bool expectedDirectPlay)
     {
-        return new ReplayGainPlaybackInfoFilter.PlaybackInfoRequest(
-            EnableDirectPlay: null,
-            EnableTranscoding: null,
-            Profile: new DeviceProfile {
-                TranscodingProfiles = [new TranscodingProfile { Type = DlnaProfileType.Video, Container = "ts" }]
-            });
+        using var playback = new PlaybackRequest();
+        var source = CreateAudioSource();
+        source.Id = "selected";
+        playback.Dto.EnableTranscoding = bodyFlag;
+        playback.CacheMeasurement(source, 0);
+
+        var enableDirectPlay = await playback.Run([source], [source], queryFlag);
+
+        enableDirectPlay.Should().Be(expectedDirectPlay);
+    }
+
+    private static DeviceProfile CreateProfile()
+    {
+        return new DeviceProfile {
+            TranscodingProfiles = [new TranscodingProfile { Type = DlnaProfileType.Video, Container = "ts" }]
+        };
     }
 
     private static ReplayGainPlaybackInfoFilter CreateFilter()
@@ -330,7 +329,7 @@ public sealed class ReplayGainPlaybackInfoFilterTests
             _cache = new LoudnessCacheStore(paths.Object, NullLogger<LoudnessCacheStore>.Instance);
         }
 
-        public FakePlaybackInfoDto Dto { get; } = new() { DeviceProfile = CreateRequest().Profile };
+        public FakePlaybackInfoDto Dto { get; } = new() { DeviceProfile = CreateProfile() };
 
         public void CacheMeasurement(MediaSourceInfo source, int streamIndex)
         {
@@ -341,7 +340,7 @@ public sealed class ReplayGainPlaybackInfoFilterTests
                 [new LoudnessStreamResult { StreamIndex = streamIndex, InputI = -25 }], _config.MeasurementMethod);
         }
 
-        public async Task<bool> Run(MediaSourceInfo[] sources, MediaSourceInfo[] responseSources)
+        public async Task<bool> Run(MediaSourceInfo[] sources, MediaSourceInfo[] responseSources, bool? queryEnableTranscoding = null)
         {
             var item = new Video { Id = Guid.NewGuid() };
             var user = new User("playback", "auth", "reset");
@@ -356,12 +355,12 @@ public sealed class ReplayGainPlaybackInfoFilterTests
             var filter = new ReplayGainPlaybackInfoFilter(_cache, library.Object, mediaSources.Object, users.Object,
                 NullLogger<ReplayGainPlaybackInfoFilter>.Instance);
 
-            var context = CreateUserContext(user.Id, new Dictionary<string, object?> { ["playbackInfoDto"] = Dto }, false);
+            var context = CreatePostedContext(new Dictionary<string, object?> { ["playbackInfoDto"] = Dto }, authenticatedUserId: user.Id);
+            if (queryEnableTranscoding.HasValue) {
+                context.ActionArguments["enableTranscoding"] = queryEnableTranscoding.Value;
+            }
+
             context.RouteData.Values["itemId"] = item.Id;
-            var descriptor = (ControllerActionDescriptor)context.ActionDescriptor;
-            descriptor.ControllerName = "MediaInfo";
-            descriptor.ActionName = "GetPostedPlaybackInfo";
-            descriptor.Parameters = [new ParameterDescriptor { Name = "enableDirectPlay", ParameterType = typeof(bool?) }];
             var enableDirectPlay = true;
             await filter.ExecuteAsync(context, () => {
                 context.ActionArguments.TryGetValue("enableDirectPlay", out var query);
@@ -379,6 +378,7 @@ public sealed class ReplayGainPlaybackInfoFilterTests
     private sealed class FakePlaybackInfoDto
     {
         public bool? EnableDirectPlay { get; set; }
+        public bool? EnableTranscoding { get; set; }
         public Guid? UserId { get; set; }
         public DeviceProfile? DeviceProfile { get; set; }
         public string? MediaSourceId { get; set; }
