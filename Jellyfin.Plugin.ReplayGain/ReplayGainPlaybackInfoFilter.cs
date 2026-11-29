@@ -148,7 +148,8 @@ public sealed class ReplayGainPlaybackInfoFilter(
             return false;
         }
 
-        var skipReason = GetSkipReason(request, selected, item.MediaType);
+        var mediaType = item.MediaType;
+        var skipReason = GetSkipReason(request, selected, mediaType);
         if (skipReason is not null) {
             logger.LogDebug(
                 "ReplayGain did not change the PlaybackInfo request for item {ItemId}, source {SourceId}: {Reason}",
@@ -156,7 +157,14 @@ public sealed class ReplayGainPlaybackInfoFilter(
             return true;
         }
 
-        if (!RequiresNormalization(selected, audioStreamIndex, config, out var reason)) {
+        // Video playback only honors the requested track for the matching media source. The audio planner uses
+        // the source's default stream regardless of the request index.
+        var requestedAudioIndex = mediaType == MediaType.Video && !string.IsNullOrWhiteSpace(mediaSourceId)
+            ? audioStreamIndex
+            : null;
+        var defaultAudioIndex = mediaType == MediaType.Video ? selected.DefaultAudioStreamIndex : null;
+        var selectedAudioIndex = selected.GetDefaultAudioStream(requestedAudioIndex ?? defaultAudioIndex)?.Index;
+        if (!RequiresNormalization(selected, selectedAudioIndex, config, out var reason)) {
             logger.LogDebug(
                 "ReplayGain left direct play enabled for item {ItemId}, source {SourceId}: {Reason}",
                 itemId, selected.Id, reason);
@@ -293,7 +301,7 @@ public sealed class ReplayGainPlaybackInfoFilter(
             return false;
         }
 
-        var selectedIndex = audioStreamIndex ?? mediaSource.DefaultAudioStreamIndex ?? signatures.FirstOrDefault()?.Index;
+        var selectedIndex = audioStreamIndex ?? mediaSource.GetDefaultAudioStream(mediaSource.DefaultAudioStreamIndex)?.Index;
         var stream = selectedIndex.HasValue
             ? result.Streams.FirstOrDefault(value => value.StreamIndex == selectedIndex.Value)
             : null;

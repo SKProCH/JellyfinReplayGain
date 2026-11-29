@@ -261,6 +261,30 @@ public sealed class ReplayGainPlaybackInfoFilterTests
         enableDirectPlay.Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData(true, -1, 1)]
+    [InlineData(true, 0, 0)]
+    [InlineData(false, 0, 1)]
+    public async Task PlaybackInfo_UsesMeasurementForTheTrackJellyfinWouldSelect(
+        bool hasMediaSourceId, int requestedIndex, int measuredIndex)
+    {
+        using var playback = new PlaybackRequest();
+        var source = CreateAudioSource();
+        source.Id = "selected";
+        source.DefaultAudioStreamIndex = 1;
+        source.MediaStreams = [
+            new MediaStream { Type = MediaStreamType.Audio, Index = 0 },
+            new MediaStream { Type = MediaStreamType.Audio, Index = 1, IsDefault = true }
+        ];
+        playback.Dto.MediaSourceId = hasMediaSourceId ? source.Id : null;
+        playback.Dto.AudioStreamIndex = requestedIndex;
+        playback.CacheMeasurement(source, measuredIndex);
+
+        var enableDirectPlay = await playback.Run([source], [source]);
+
+        enableDirectPlay.Should().BeFalse();
+    }
+
     private static ReplayGainPlaybackInfoFilter.PlaybackInfoRequest CreateRequest()
     {
         return new ReplayGainPlaybackInfoFilter.PlaybackInfoRequest(
@@ -358,5 +382,6 @@ public sealed class ReplayGainPlaybackInfoFilterTests
         public Guid? UserId { get; set; }
         public DeviceProfile? DeviceProfile { get; set; }
         public string? MediaSourceId { get; set; }
+        public int? AudioStreamIndex { get; set; }
     }
 }
