@@ -2,7 +2,11 @@ using System.Security.Claims;
 using Jellyfin.Plugin.ReplayGain.Loudness;
 using Jellyfin.Plugin.ReplayGain.Loudnorm;
 using Jellyfin.Data.Enums;
+using Jellyfin.Database.Implementations.Entities;
+using Jellyfin.Plugin.ReplayGain.Configuration;
+using Jellyfin.Plugin.ReplayGain.Loudness.Models;
 using MediaBrowser.Common.Configuration;
+using MediaBrowser.Controller.Entities;
 using MediaBrowser.Model.Dlna;
 using MediaBrowser.Controller.Library;
 using Microsoft.AspNetCore.Http;
@@ -13,6 +17,7 @@ using Microsoft.AspNetCore.Mvc.Filters;
 using Microsoft.AspNetCore.Routing;
 using MediaBrowser.Model.Dto;
 using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.MediaInfo;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 
@@ -223,6 +228,39 @@ public sealed class ReplayGainPlaybackInfoFilterTests
             .Should().NotBeNull();
     }
 
+    [Fact]
+    public async Task PlaybackInfo_WhenMultipleVersionsAreAvailable_EvaluatesTheControllerResponse()
+    {
+        using var playback = new PlaybackRequest();
+        var first = CreateAudioSource();
+        first.Id = "first";
+        var preferred = CreateAudioSource();
+        preferred.Id = "preferred";
+        playback.CacheMeasurement(preferred, 0);
+
+        var enableDirectPlay = await playback.Run([first, preferred], [preferred, first]);
+
+        enableDirectPlay.Should().BeTrue();
+        preferred.SupportsDirectPlay.Should().BeFalse();
+        first.SupportsDirectPlay.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task PlaybackInfo_WhenOneVersionIsRequested_OverridesDirectPlayBeforePlanning()
+    {
+        using var playback = new PlaybackRequest();
+        var other = CreateAudioSource();
+        other.Id = "other";
+        var selected = CreateAudioSource();
+        selected.Id = "selected";
+        playback.Dto.MediaSourceId = "SELECTED";
+        playback.CacheMeasurement(selected, 0);
+
+        var enableDirectPlay = await playback.Run([other, selected], [selected]);
+
+        enableDirectPlay.Should().BeFalse();
+    }
+
     private static ReplayGainPlaybackInfoFilter.PlaybackInfoRequest CreateRequest()
     {
         return new ReplayGainPlaybackInfoFilter.PlaybackInfoRequest(
@@ -255,9 +293,70 @@ public sealed class ReplayGainPlaybackInfoFilterTests
         };
     }
 
+    private sealed class PlaybackRequest : IDisposable
+    {
+        private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory();
+        private readonly LoudnessCacheStore _cache;
+        private readonly PluginConfiguration _config = new();
+
+        public PlaybackRequest()
+        {
+            var paths = new Mock<IApplicationPaths>();
+            paths.Setup(value => value.DataPath).Returns(_directory.FullName);
+            _cache = new LoudnessCacheStore(paths.Object, NullLogger<LoudnessCacheStore>.Instance);
+        }
+
+        public FakePlaybackInfoDto Dto { get; } = new() { DeviceProfile = CreateRequest().Profile };
+
+        public void CacheMeasurement(MediaSourceInfo source, int streamIndex)
+        {
+            source.Path = Path.Combine(_directory.FullName, source.Id + ".mkv");
+            File.WriteAllText(source.Path, "sample");
+            var signatures = source.MediaStreams.Select(stream => new AudioStreamSignature { Index = stream.Index }).ToArray();
+            _cache.Put(source.Path, FileSignature.FromFile(source.Path), signatures,
+                [new LoudnessStreamResult { StreamIndex = streamIndex, InputI = -25 }], _config.MeasurementMethod);
+        }
+
+        public async Task<bool> Run(MediaSourceInfo[] sources, MediaSourceInfo[] responseSources)
+        {
+            var item = new Video { Id = Guid.NewGuid() };
+            var user = new User("playback", "auth", "reset");
+            var library = new Mock<ILibraryManager>();
+            library.Setup(manager => manager.GetItemById<BaseItem>(item.Id, user)).Returns(item);
+            var users = new Mock<IUserManager>();
+            users.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
+            var mediaSources = new Mock<IMediaSourceManager>();
+            mediaSources.Setup(manager => manager.GetPlaybackMediaSources(item, user, true, true, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(sources);
+            mediaSources.Setup(manager => manager.GetStaticMediaSources(item, false, user)).Returns(sources);
+            var filter = new ReplayGainPlaybackInfoFilter(_cache, library.Object, mediaSources.Object, users.Object,
+                NullLogger<ReplayGainPlaybackInfoFilter>.Instance);
+
+            var context = CreateUserContext(user.Id, new Dictionary<string, object?> { ["playbackInfoDto"] = Dto }, false);
+            context.RouteData.Values["itemId"] = item.Id;
+            var descriptor = (ControllerActionDescriptor)context.ActionDescriptor;
+            descriptor.ControllerName = "MediaInfo";
+            descriptor.ActionName = "GetPostedPlaybackInfo";
+            descriptor.Parameters = [new ParameterDescriptor { Name = "enableDirectPlay", ParameterType = typeof(bool?) }];
+            var enableDirectPlay = true;
+            await filter.ExecuteAsync(context, () => {
+                context.ActionArguments.TryGetValue("enableDirectPlay", out var query);
+                enableDirectPlay = query as bool? ?? Dto.EnableDirectPlay ?? true;
+                var info = new PlaybackInfoResponse { MediaSources = responseSources };
+                return Task.FromResult(new ActionExecutedContext(context, [], context.Controller) { Result = new OkObjectResult(info) });
+            }, _config);
+
+            return enableDirectPlay;
+        }
+
+        public void Dispose() => _directory.Delete(true);
+    }
+
     private sealed class FakePlaybackInfoDto
     {
         public bool? EnableDirectPlay { get; set; }
         public Guid? UserId { get; set; }
+        public DeviceProfile? DeviceProfile { get; set; }
+        public string? MediaSourceId { get; set; }
     }
 }
