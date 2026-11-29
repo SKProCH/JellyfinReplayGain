@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Text;
+using Jellyfin.Data;
+using Jellyfin.Database.Implementations.Enums;
 using Jellyfin.Plugin.ReplayGain.Loudness;
 using Jellyfin.Plugin.ReplayGain.Loudnorm;
 using Jellyfin.Plugin.ReplayGain.Loudness.Models;
@@ -72,7 +74,8 @@ public sealed class ReplayGainTranscodeManager : ITranscodeManager {
         CancellationTokenSource cancellationTokenSource,
         string? workingDirectory = null) {
         var command = commandLineArguments;
-        if (_isEnabled() && IsAudioTranscode(state)) {
+        if (_isEnabled() && IsAudioTranscode(state) &&
+            (state.User is null || state.User.HasPermission(PermissionKind.EnableAudioPlaybackTranscoding))) {
             var filter = GetFilter(state);
             if (filter is not null) {
                 if (EncodingHelper.IsCopyCodec(state.OutputAudioCodec)) {
