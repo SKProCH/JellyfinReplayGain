@@ -17,6 +17,11 @@ public sealed class PluginServiceRegistrator : IPluginServiceRegistrator {
         serviceCollection.AddSingleton<IScheduledTask>(serviceProvider =>
             serviceProvider.GetRequiredService<LoudnormAnalyzer>());
         serviceCollection.AddSingleton<ILibraryPostScanTask, LoudnormPostScanTask>();
+        var plannerType = serviceCollection.FirstOrDefault(static descriptor =>
+            descriptor.ServiceType.FullName == "Jellyfin.Api.Helpers.MediaInfoHelper")?.ServiceType;
+        if (PlaybackInfoPlanner.Bind(plannerType) is { } planner) {
+            serviceCollection.AddSingleton(planner);
+        }
         serviceCollection.AddSingleton<ReplayGainPlaybackInfoFilter>();
         serviceCollection.Configure<MvcOptions>(options => options.Filters.Add<ReplayGainPlaybackInfoFilter>());
         if (serviceCollection.Any(descriptor => descriptor.ServiceType == typeof(ITranscodeManager))) {

@@ -1,9 +1,16 @@
+using System.Text.Json;
+using Jellyfin.Data;
+using MediaBrowser.Controller.Entities;
+using Jellyfin.Database.Implementations.Enums;
+using MediaBrowser.Common.Extensions;
+using MediaBrowser.Controller.Devices;
+using MediaBrowser.Controller.MediaEncoding;
+using Microsoft.AspNetCore.WebUtilities;
 using Jellyfin.Data.Enums;
 using Jellyfin.Plugin.ReplayGain.Loudness;
 using Jellyfin.Plugin.ReplayGain.Loudnorm;
 using Jellyfin.Plugin.ReplayGain.Configuration;
 using Jellyfin.Plugin.ReplayGain.Loudness.Models;
-using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Dlna;
 using MediaBrowser.Model.Dto;
@@ -18,8 +25,10 @@ namespace Jellyfin.Plugin.ReplayGain;
 public sealed class ReplayGainPlaybackInfoFilter(
     LoudnessCacheStore loudnessCache,
     ILibraryManager libraryManager,
-    IMediaSourceManager mediaSourceManager,
     IUserManager userManager,
+    IDeviceManager deviceManager,
+    IMediaEncoder mediaEncoder,
+    EncodingHelper encodingHelper,
     ILogger<ReplayGainPlaybackInfoFilter> logger) : IAsyncActionFilter {
     private const string UserIdClaimType = "Jellyfin-UserId";
     private const string AdministratorRole = "Administrator";
@@ -30,166 +39,127 @@ public sealed class ReplayGainPlaybackInfoFilter(
 
     internal async Task ExecuteAsync(
         ActionExecutingContext context, ActionExecutionDelegate next, PluginConfiguration? config) {
-        if (config is not { Enabled: true }) {
-            await next();
+        var executed = await next();
+        if (config is not { Enabled: true } || executed.Canceled || executed.Exception is not null ||
+            !TryGetPlaybackInfo(executed.Result, out var info) || string.IsNullOrEmpty(info.PlaySessionId)) {
             return;
         }
 
-        // Disabling direct play has to happen before the server builds the stream info. If it is only flipped on the
-        // response, the server has already planned direct play and returns a source that claims direct stream support
-        // without a TranscodingUrl, so clients fall back to a progressive stream that ignores the selected audio track
-        // and start position and cannot be seeked.
-        var decidedBeforeExecution = false;
         try {
-            if (PlaybackInfoBody.GetPosted(context) is { } body) {
-                decidedBeforeExecution = await DecideBeforeExecutionAsync(context, body, config);
-            }
+            ReplanResponse(context, info, config);
         } catch (Exception ex) {
-            logger.LogWarning(ex, "ReplayGain could not evaluate the PlaybackInfo request before execution");
-        }
-
-        var executedContext = await next();
-        if (decidedBeforeExecution || !TryGetPlaybackInfo(executedContext.Result, out var playbackInfo)) {
-            return;
-        }
-
-        if (!Guid.TryParse(Convert.ToString(context.RouteData.Values["itemId"]), out var itemId)) {
-            return;
-        }
-
-        // Fallback for requests that could not be decided up front (GET PlaybackInfo, no posted device profile, ...).
-        foreach (var mediaSource in playbackInfo.MediaSources) {
-            if (!mediaSource.SupportsDirectPlay) {
-                logger.LogDebug(
-                    "ReplayGain matched PlaybackInfo for item {ItemId}, source {SourceId}, but did not change it: direct play is already disabled",
-                    itemId, mediaSource.Id);
-                continue;
-            }
-
-            if (mediaSource is { SupportsDirectStream: false, SupportsTranscoding: false }) {
-                logger.LogDebug(
-                    "ReplayGain matched PlaybackInfo for item {ItemId}, source {SourceId}, but did not change it: direct stream and transcoding are unavailable",
-                    itemId, mediaSource.Id);
-                continue;
-            }
-
-            if (!RequiresNormalization(mediaSource, null, config, out var reason)) {
-                logger.LogDebug(
-                    "ReplayGain matched PlaybackInfo for item {ItemId}, source {SourceId}, but did not change it: {Reason}",
-                    itemId, mediaSource.Id, reason);
-                continue;
-            }
-
-            mediaSource.SupportsDirectPlay = false;
-            logger.LogInformation(
-                "ReplayGain disabled direct play for item {ItemId}, source {SourceId}, path {Path} to allow loudness adjustment",
-                itemId, mediaSource.Id, mediaSource.Path);
+            logger.LogWarning(ex, "ReplayGain could not replan the PlaybackInfo response");
         }
     }
 
-    /// <summary>
-    /// Evaluates a posted PlaybackInfo request before the server builds its stream info and, when the selected audio
-    /// stream needs loudness adjustment, makes the server build the response as if the client sent enableDirectPlay=false.
-    /// </summary>
-    /// <returns>true if the request was fully evaluated and the response-side fallback must not run.</returns>
-    private async Task<bool> DecideBeforeExecutionAsync(
-        ActionExecutingContext context, PlaybackInfoBody body, PluginConfiguration config) {
-        if (body.EnableDirectPlay == false || body.EnableTranscoding == false) {
-            return true;
+    private void ReplanResponse(ActionExecutingContext context, PlaybackInfoResponse info, PluginConfiguration config) {
+        if (PlaybackInfoBody.GetPosted(context) is not { } body || body.EnableDirectPlay == false ||
+            body.EnableTranscoding == false || !string.IsNullOrWhiteSpace(body.LiveStreamId) ||
+            !Guid.TryParse(Convert.ToString(context.RouteData.Values["itemId"]), out var itemId)) {
+            return;
         }
 
-        var profile = body.DeviceProfile;
-        if (profile is null || !string.IsNullOrWhiteSpace(body.LiveStreamId)) {
-            return false;
+        var http = context.HttpContext;
+        var profile = body.DeviceProfile ?? deviceManager.GetCapabilities(http.User.FindFirst("Jellyfin-DeviceId")?.Value)?.DeviceProfile;
+        if (profile is null || GetPlaybackUserId(context, body.UserId) is not { } userId ||
+            userManager.GetUserById(userId) is not { } user ||
+            libraryManager.GetItemById<BaseItem>(itemId, user) is not { } item ||
+            item.MediaType is not (MediaType.Video or MediaType.Audio) ||
+            !user.HasPermission(PermissionKind.EnableAudioPlaybackTranscoding) ||
+            http.RequestServices?.GetService(typeof(PlaybackInfoPlanner)) is not PlaybackInfoPlanner planner ||
+            http.RequestServices.GetService(planner.ServiceType) is not { } helper) {
+            return;
         }
 
-        if (!Guid.TryParse(Convert.ToString(context.RouteData.Values["itemId"]), out var itemId)) {
-            return false;
-        }
-
-        var userId = GetPlaybackUserId(context, body.UserId);
-        if (userId is null || userManager.GetUserById(userId.Value) is not { } user ||
-            libraryManager.GetItemById<BaseItem>(itemId, user) is not { } item || item is not IHasMediaSources) {
-            return false;
-        }
-
-        var mediaSourceId = body.MediaSourceId;
-        var sources = await mediaSourceManager.GetPlaybackMediaSources(item, user, true, true, context.HttpContext.RequestAborted);
-        MediaSourceInfo? selected = null;
-        foreach (var source in sources) {
-            if (!string.IsNullOrWhiteSpace(mediaSourceId) &&
-                !string.Equals(source.Id, mediaSourceId, StringComparison.OrdinalIgnoreCase)) {
+        var video = item.MediaType == MediaType.Video;
+        var canEncodeVideo = !video || user.HasPermission(PermissionKind.EnableVideoPlaybackTranscoding);
+        MediaSourceInfo[]? replacements = null;
+        for (var i = 0; i < info.MediaSources.Count; i++) {
+            var source = info.MediaSources[i];
+            if (!source.SupportsDirectPlay || source.RequiresOpening || !string.IsNullOrEmpty(source.LiveStreamId) ||
+                source.IsInfiniteStream || string.IsNullOrEmpty(source.Id) || !source.SupportsTranscoding) {
                 continue;
             }
 
-            if (selected is not null) {
-                // The override affects every candidate. Let Jellyfin pick and evaluate the resulting sources individually.
+            var audioIndex = video ? source.DefaultAudioStreamIndex
+                : encodingHelper.GetMediaStream(source.MediaStreams, null, MediaStreamType.Audio, true)?.Index;
+            if (audioIndex is not >= 0 || !RequiresNormalization(source, audioIndex, config, out _)) {
+                continue;
+            }
+
+            // Jellyfin mutates nested subtitle and attachment data as well as the source itself.
+            var candidate = JsonSerializer.Deserialize<MediaSourceInfo>(JsonSerializer.SerializeToUtf8Bytes(source))!;
+            candidate.DefaultAudioIndexSource = source.DefaultAudioIndexSource;
+            candidate.TranscodingUrl = null;
+            candidate.TranscodingContainer = null;
+            planner.Replan(helper, item, candidate, profile, http.User, body, info.PlaySessionId!, userId,
+                video ? audioIndex : null, http.GetNormalizedRemoteIP());
+            if ((video && candidate.DefaultAudioStreamIndex != audioIndex) ||
+                !IsUsablePlan(candidate, profile, video ? DlnaProfileType.Video : DlnaProfileType.Audio,
+                    canEncodeVideo, body.AllowVideoStreamCopy != false)) {
+                continue;
+            }
+
+            replacements ??= info.MediaSources.ToArray();
+            replacements[i] = candidate;
+        }
+
+        if (replacements is not null) {
+            info.MediaSources = replacements;
+        }
+    }
+
+    private bool IsUsablePlan(MediaSourceInfo candidate, DeviceProfile profile, DlnaProfileType type,
+        bool canEncodeVideo, bool allowVideoStreamCopy) {
+        if (candidate.SupportsDirectPlay || candidate.SupportsDirectStream || !candidate.SupportsTranscoding ||
+            string.IsNullOrEmpty(candidate.TranscodingContainer) || string.IsNullOrEmpty(candidate.TranscodingUrl)) {
+            return false;
+        }
+
+        var url = candidate.TranscodingUrl.AsSpan();
+        var separator = url.IndexOf('?');
+        if (separator < 0) {
+            return false;
+        }
+
+        var query = QueryHelpers.ParseQuery(candidate.TranscodingUrl[separator..]);
+        var codecs = query.TryGetValue("AudioCodec", out var audioCodecs) ? audioCodecs.ToString() : null;
+        if (string.IsNullOrEmpty(codecs)) {
+            var extension = Path.GetExtension(url[..separator]);
+            if (type != DlnaProfileType.Audio || candidate.TranscodingSubProtocol != MediaStreamProtocol.http ||
+                extension.Length <= 1 || !extension[1..].Equals(candidate.TranscodingContainer, StringComparison.OrdinalIgnoreCase)) {
                 return false;
             }
 
-            selected = source;
+            codecs = encodingHelper.InferAudioCodec(extension[1..].ToString());
         }
 
-        if (selected is null || selected.RequiresOpening) {
+        var outputAudioCodec = codecs.Split(',').FirstOrDefault(mediaEncoder.CanEncodeToAudioCodec);
+        if (outputAudioCodec is null) {
             return false;
         }
 
-        var mediaType = item.MediaType;
-        var skipReason = GetSkipReason(profile, selected, mediaType);
-        if (skipReason is not null) {
-            logger.LogDebug(
-                "ReplayGain did not change the PlaybackInfo request for item {ItemId}, source {SourceId}: {Reason}",
-                itemId, selected.Id, skipReason);
-            return true;
+        var videoCodec = candidate.VideoStream?.Codec;
+        if (!canEncodeVideo && (!allowVideoStreamCopy || string.IsNullOrEmpty(videoCodec) ||
+            !query.TryGetValue("VideoCodec", out var videoCodecs) ||
+            !videoCodecs.ToString().Split(',').Contains(videoCodec, StringComparer.OrdinalIgnoreCase) ||
+            (candidate.DefaultSubtitleStreamIndex is >= 0 && candidate.MediaStreams.Any(stream =>
+                stream.Type == MediaStreamType.Subtitle && stream.Index == candidate.DefaultSubtitleStreamIndex &&
+                stream.DeliveryMethod == SubtitleDeliveryMethod.Encode)))) {
+            return false;
         }
 
-        // Video playback only honors the requested track for the matching media source. The audio planner uses
-        // the source's default stream regardless of the request index.
-        var requestedAudioIndex = mediaType == MediaType.Video && !string.IsNullOrWhiteSpace(mediaSourceId)
-            ? body.AudioStreamIndex
-            : null;
-        var defaultAudioIndex = mediaType == MediaType.Video ? selected.DefaultAudioStreamIndex : null;
-        var selectedAudioIndex = selected.GetDefaultAudioStream(requestedAudioIndex ?? defaultAudioIndex)?.Index;
-        if (!RequiresNormalization(selected, selectedAudioIndex, config, out var reason)) {
-            logger.LogDebug(
-                "ReplayGain left direct play enabled for item {ItemId}, source {SourceId}: {Reason}",
-                itemId, selected.Id, reason);
-            return true;
+        foreach (var entry in profile.TranscodingProfiles) {
+            if (entry.Type == type && entry.Context == EncodingContext.Streaming &&
+                entry.Protocol == candidate.TranscodingSubProtocol &&
+                string.Equals(entry.Container, candidate.TranscodingContainer, StringComparison.OrdinalIgnoreCase) &&
+                (canEncodeVideo || entry.VideoCodec.Split(',').Contains(videoCodec!, StringComparer.OrdinalIgnoreCase)) &&
+                (entry.AudioCodec ?? entry.Container).Split(',').Contains(outputAudioCodec, StringComparer.OrdinalIgnoreCase)) {
+                return true;
+            }
         }
 
-        body.DisableDirectPlay();
-        logger.LogInformation(
-            "ReplayGain requested PlaybackInfo without direct play for item {ItemId}, source {SourceId}, path {Path} to allow loudness adjustment",
-            itemId, selected.Id, selected.Path);
-        return true;
-    }
-
-    /// <summary>
-    /// Returns why direct play must not be disabled up front, or null if it may be. Disabling direct play is only safe
-    /// when the server can produce a transcoding URL instead; otherwise the source could end up with no playable method.
-    /// </summary>
-    internal static string? GetSkipReason(DeviceProfile deviceProfile, MediaSourceInfo source, MediaType mediaType) {
-        if (!source.SupportsTranscoding) {
-            return "transcoding is not allowed for this user or source";
-        }
-
-        var profileType = mediaType switch {
-            MediaType.Video => DlnaProfileType.Video,
-            MediaType.Audio => DlnaProfileType.Audio,
-            _ => (DlnaProfileType?)null
-        };
-        if (profileType is null) {
-            return $"media type {mediaType} is not handled";
-        }
-
-        if (!deviceProfile.TranscodingProfiles.Any(profile =>
-                profile.Type == profileType && profile.Context == EncodingContext.Streaming &&
-                (profileType != DlnaProfileType.Video || !source.UseMostCompatibleTranscodingProfile ||
-                 string.Equals(profile.Container, "ts", StringComparison.OrdinalIgnoreCase)))) {
-            return $"the device profile has no compatible streaming {profileType} transcoding profile";
-        }
-
-        return null;
+        return false;
     }
 
     internal static Guid? GetPlaybackUserId(ActionExecutingContext context, Guid? requestedUserId) {

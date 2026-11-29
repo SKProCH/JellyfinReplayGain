@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Linq.Expressions;
 using MediaBrowser.Model.Dlna;
-using Microsoft.AspNetCore.Mvc.Abstractions;
 using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Mvc.Filters;
 
@@ -14,13 +13,11 @@ internal readonly struct PlaybackInfoBody {
     private static readonly ConcurrentDictionary<Type, Lazy<Accessors>> Cache = new();
 
     private readonly IDictionary<string, object?> _arguments;
-    private readonly IList<ParameterDescriptor> _parameters;
     private readonly object? _dto;
     private readonly Accessors? _accessors;
 
     private PlaybackInfoBody(ActionExecutingContext context, object? dto) {
         _arguments = context.ActionArguments;
-        _parameters = context.ActionDescriptor.Parameters;
         _dto = dto;
         _accessors = dto is null ? null : Cache.GetOrAdd(
             dto.GetType(), static type => new Lazy<Accessors>(() => new Accessors(type))).Value;
@@ -43,17 +40,11 @@ internal readonly struct PlaybackInfoBody {
     public DeviceProfile? DeviceProfile => _accessors?.DeviceProfile?.Invoke(_dto!);
     public string? LiveStreamId => GetArgument<string>("liveStreamId") ?? _accessors?.LiveStreamId?.Invoke(_dto!);
     public Guid? UserId => GetArgument<Guid?>("userId") ?? _accessors?.UserId?.Invoke(_dto!);
-    public string? MediaSourceId => GetArgument<string>("mediaSourceId") ?? _accessors?.MediaSourceId?.Invoke(_dto!);
-    public int? AudioStreamIndex => GetArgument<int?>("audioStreamIndex") ?? _accessors?.AudioStreamIndex?.Invoke(_dto!);
-
-    public void DisableDirectPlay() {
-        // Query takes precedence where Jellyfin still exposes the obsolete parameter.
-        if (_parameters.Any(static parameter => parameter.Name == EnableDirectPlayArgument)) {
-            _arguments[EnableDirectPlayArgument] = false;
-        }
-
-        _accessors?.DisableDirectPlay?.Invoke(_dto!);
-    }
+    public int? MaxStreamingBitrate => GetArgument<int?>("maxStreamingBitrate") ?? _accessors?.MaxStreamingBitrate?.Invoke(_dto!);
+    public long? StartTimeTicks => GetArgument<long?>("startTimeTicks") ?? _accessors?.StartTimeTicks?.Invoke(_dto!);
+    public int? MaxAudioChannels => GetArgument<int?>("maxAudioChannels") ?? _accessors?.MaxAudioChannels?.Invoke(_dto!);
+    public bool? AllowVideoStreamCopy => GetArgument<bool?>("allowVideoStreamCopy") ?? _accessors?.AllowVideoStreamCopy?.Invoke(_dto!);
+    public bool? AlwaysBurnInSubtitleWhenTranscoding => _accessors?.AlwaysBurnInSubtitleWhenTranscoding?.Invoke(_dto!);
 
     private T? GetArgument<T>(string name) {
         return _arguments.TryGetValue(name, out var value) && value is T typed ? typed : default;
@@ -66,9 +57,12 @@ internal readonly struct PlaybackInfoBody {
         public readonly Func<object, DeviceProfile?>? DeviceProfile = CreateGetter<DeviceProfile?>(type, nameof(DeviceProfile));
         public readonly Func<object, string?>? LiveStreamId = CreateGetter<string?>(type, nameof(LiveStreamId));
         public readonly Func<object, Guid?>? UserId = CreateGetter<Guid?>(type, nameof(UserId));
-        public readonly Func<object, string?>? MediaSourceId = CreateGetter<string?>(type, nameof(MediaSourceId));
-        public readonly Func<object, int?>? AudioStreamIndex = CreateGetter<int?>(type, nameof(AudioStreamIndex));
-        public readonly Action<object>? DisableDirectPlay = CreateDirectPlaySetter(type);
+        public readonly Func<object, int?>? MaxStreamingBitrate = CreateGetter<int?>(type, nameof(MaxStreamingBitrate));
+        public readonly Func<object, long?>? StartTimeTicks = CreateGetter<long?>(type, nameof(StartTimeTicks));
+        public readonly Func<object, int?>? MaxAudioChannels = CreateGetter<int?>(type, nameof(MaxAudioChannels));
+        public readonly Func<object, bool?>? AllowVideoStreamCopy = CreateGetter<bool?>(type, nameof(AllowVideoStreamCopy));
+        public readonly Func<object, bool?>? AlwaysBurnInSubtitleWhenTranscoding =
+            CreateGetter<bool?>(type, nameof(AlwaysBurnInSubtitleWhenTranscoding));
     }
 
     private static Func<object, T>? CreateGetter<T>(Type type, string name) {
@@ -81,18 +75,5 @@ internal readonly struct PlaybackInfoBody {
         var target = Expression.Parameter(typeof(object));
         var read = Expression.Call(Expression.Convert(target, type), getter);
         return Expression.Lambda<Func<object, T>>(Expression.Convert(read, typeof(T)), target).Compile();
-    }
-
-    private static Action<object>? CreateDirectPlaySetter(Type type) {
-        var property = type.GetProperty(nameof(EnableDirectPlay));
-        if (property?.SetMethod is not { IsPublic: true, IsStatic: false } setter || setter.GetParameters().Length != 1 ||
-            (property.PropertyType != typeof(bool?) && property.PropertyType != typeof(bool))) {
-            return null;
-        }
-
-        var target = Expression.Parameter(typeof(object));
-        var disable = Expression.Convert(Expression.Constant(false), property.PropertyType);
-        var write = Expression.Call(Expression.Convert(target, type), setter, disable);
-        return Expression.Lambda<Action<object>>(write, target).Compile();
     }
 }

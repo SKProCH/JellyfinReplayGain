@@ -1,3 +1,12 @@
+using MediaBrowser.Controller.IO;
+using MediaBrowser.Controller.Entities.Audio;
+using Microsoft.Extensions.Configuration;
+using System.Net;
+using Jellyfin.Data;
+using Jellyfin.Database.Implementations.Enums;
+using MediaBrowser.Controller.Devices;
+using MediaBrowser.Controller.MediaEncoding;
+using Microsoft.Extensions.DependencyInjection;
 using System.Security.Claims;
 using Jellyfin.Plugin.ReplayGain.Loudness;
 using Jellyfin.Plugin.ReplayGain.Loudnorm;
@@ -66,34 +75,6 @@ public sealed class ReplayGainPlaybackInfoFilterTests
         source.SupportsTranscoding.Should().BeTrue();
     }
 
-    [Fact]
-    public void ForceDirectPlayOff_SetsQueryArgumentWhenClientDidNotSendIt()
-    {
-        var arguments = new Dictionary<string, object?>();
-
-        var body = PlaybackInfoBody.GetPosted(CreatePostedContext(arguments))!.Value;
-        body.DisableDirectPlay();
-
-        arguments.Should().ContainKey("enableDirectPlay")
-            .WhoseValue.Should().Be(false);
-    }
-
-    [Fact]
-    public void ForceDirectPlayOff_OverridesClientRequestAndBody()
-    {
-        var dto = new FakePlaybackInfoDto { EnableDirectPlay = true };
-        var arguments = new Dictionary<string, object?> {
-            ["enableDirectPlay"] = true,
-            ["playbackInfoDto"] = dto
-        };
-
-        var body = PlaybackInfoBody.GetPosted(CreatePostedContext(arguments))!.Value;
-        body.DisableDirectPlay();
-
-        arguments["enableDirectPlay"].Should().Be(false);
-        dto.EnableDirectPlay.Should().BeFalse();
-    }
-
     [Theory]
     [InlineData("MediaInfo", "GetPostedPlaybackInfo", true)]
     [InlineData("MediaInfo", "GetPlaybackInfo", false)]
@@ -105,10 +86,10 @@ public sealed class ReplayGainPlaybackInfoFilterTests
             ActionName = action
         };
         var actionContext = new ActionContext(new DefaultHttpContext(), new RouteData(), descriptor);
-        var arguments = new Dictionary<string, object?> { ["playbackInfoDto"] = new FakePlaybackInfoDto { AudioStreamIndex = 3 } };
+        var arguments = new Dictionary<string, object?> { ["playbackInfoDto"] = new FakePlaybackInfoDto { StartTimeTicks = 3 } };
         var context = new ActionExecutingContext(actionContext, [], arguments, new object());
 
-        (PlaybackInfoBody.GetPosted(context)?.AudioStreamIndex).Should().Be(expected ? 3 : (int?)null);
+        (PlaybackInfoBody.GetPosted(context)?.StartTimeTicks).Should().Be(expected ? 3L : (long?)null);
     }
 
     [Theory]
@@ -160,137 +141,71 @@ public sealed class ReplayGainPlaybackInfoFilterTests
         return new ActionExecutingContext(actionContext, [], arguments, new object());
     }
 
-    [Fact]
-    public void ForceDirectPlayOff_WithoutQueryParameter_OnlyUpdatesBody()
-    {
-        var dto = new FakePlaybackInfoDto();
-        var arguments = new Dictionary<string, object?> { ["playbackInfoDto"] = dto };
-
-        var body = PlaybackInfoBody.GetPosted(CreatePostedContext(arguments, hasQueryParameter: false))!.Value;
-        body.DisableDirectPlay();
-
-        arguments.Should().NotContainKey("enableDirectPlay");
-        dto.EnableDirectPlay.Should().BeFalse();
-    }
-
-    [Fact]
-    public void GetSkipReason_WhenServerCanTranscode_AllowsDisablingDirectPlay()
-    {
-        ReplayGainPlaybackInfoFilter.GetSkipReason(CreateProfile(), CreateAudioSource(), MediaType.Video)
-            .Should().BeNull();
-    }
-
-    [Fact]
-    public void GetSkipReason_WhenUserMayNotTranscode_KeepsDirectPlay()
-    {
-        var source = CreateAudioSource();
-        source.SupportsTranscoding = false;
-
-        ReplayGainPlaybackInfoFilter.GetSkipReason(CreateProfile(), source, MediaType.Video)
-            .Should().NotBeNull();
-    }
-
-    [Fact]
-    public void GetSkipReason_WhenProfileCannotTranscodeThisMediaType_KeepsDirectPlay()
-    {
-        ReplayGainPlaybackInfoFilter.GetSkipReason(CreateProfile(), CreateAudioSource(), MediaType.Audio)
-            .Should().NotBeNull();
-    }
-
     [Theory]
-    [InlineData(EncodingContext.Static, "ts", false)]
-    [InlineData(EncodingContext.Streaming, "mp4", true)]
-    public void GetSkipReason_WhenPlaybackPlannerCannotUseProfile_KeepsDirectPlay(
-        EncodingContext encodingContext, string container, bool useMostCompatibleProfile)
-    {
-        var profile = CreateProfile();
-        profile.TranscodingProfiles[0].Context = encodingContext;
-        profile.TranscodingProfiles[0].Container = container;
-        var source = CreateAudioSource();
-        source.UseMostCompatibleTranscodingProfile = useMostCompatibleProfile;
-
-        ReplayGainPlaybackInfoFilter.GetSkipReason(profile, source, MediaType.Video).Should().NotBeNull();
-    }
-
-    [Fact]
-    public async Task PlaybackInfo_WhenMultipleVersionsAreAvailable_EvaluatesTheControllerResponse()
-    {
-        using var playback = new PlaybackRequest();
-        var first = CreateAudioSource();
-        first.Id = "first";
-        var preferred = CreateAudioSource();
-        preferred.Id = "preferred";
-        playback.CacheMeasurement(preferred, 0);
-
-        var enableDirectPlay = await playback.Run([first, preferred], [preferred, first]);
-
-        enableDirectPlay.Should().BeTrue();
-        preferred.SupportsDirectPlay.Should().BeFalse();
-        first.SupportsDirectPlay.Should().BeTrue();
-    }
-
-    [Fact]
-    public async Task PlaybackInfo_WhenOneVersionIsRequested_OverridesDirectPlayBeforePlanning()
+    [InlineData(true, true, true, true)]
+    [InlineData(false, true, true, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(true, true, false, false)]
+    public async Task PlaybackInfo_ReplacesOnlyTheMeasuredSourceWithAUsablePlan(
+        bool encoderAvailable, bool allowTranscoding, bool audioPermission, bool replaced)
     {
         using var playback = new PlaybackRequest();
         var other = CreateAudioSource();
         other.Id = "other";
         var selected = CreateAudioSource();
         selected.Id = "selected";
-        playback.Dto.MediaSourceId = "SELECTED";
-        playback.CacheMeasurement(selected, 0);
+        selected.DefaultAudioStreamIndex = 1;
+        selected.MediaStreams = [
+            new MediaStream { Type = MediaStreamType.Audio, Index = 0 },
+            new MediaStream { Type = MediaStreamType.Audio, Index = 1 },
+            new MediaStream { Type = MediaStreamType.Subtitle, Index = 2, DeliveryUrl = "original" }
+        ];
+        playback.Dto.StartTimeTicks = 50_000_000;
+        playback.CacheMeasurement(selected, 1);
 
-        var enableDirectPlay = await playback.Run([other, selected], [selected]);
+        var response = await playback.Run([selected, other], encoderAvailable, allowTranscoding, audioPermission);
 
-        enableDirectPlay.Should().BeFalse();
+        selected.SupportsDirectPlay.Should().BeTrue();
+        selected.MediaStreams[2].DeliveryUrl.Should().Be("original");
+        response.MediaSources[1].Should().BeSameAs(other);
+        response.MediaSources[0].SupportsDirectPlay.Should().Be(!replaced);
+        if (replaced) {
+            response.MediaSources[0].TranscodingUrl.Should().Contain("AudioStreamIndex=1&StartTimeTicks=50000000&PlaySessionId=session");
+            response.MediaSources[0].MediaStreams[2].DeliveryUrl.Should().Be("replanned");
+        } else {
+            response.MediaSources[0].Should().BeSameAs(selected);
+        }
     }
 
     [Theory]
-    [InlineData(true, -1, 1)]
-    [InlineData(true, 0, 0)]
-    [InlineData(false, 0, 1)]
-    public async Task PlaybackInfo_UsesMeasurementForTheTrackJellyfinWouldSelect(
-        bool hasMediaSourceId, int requestedIndex, int measuredIndex)
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    public async Task AudioPlayback_UsesTheEncodedTrackAndAcceptsInferredMp3(int measuredIndex, bool replaced)
     {
         using var playback = new PlaybackRequest();
+        playback.Dto.DeviceProfile = new DeviceProfile {
+            TranscodingProfiles = [new TranscodingProfile { Type = DlnaProfileType.Audio, Container = "mp3", AudioCodec = null! }]
+        };
         var source = CreateAudioSource();
-        source.Id = "selected";
-        source.DefaultAudioStreamIndex = 1;
+        source.Id = "audio";
         source.MediaStreams = [
-            new MediaStream { Type = MediaStreamType.Audio, Index = 0 },
-            new MediaStream { Type = MediaStreamType.Audio, Index = 1, IsDefault = true }
+            new MediaStream { Type = MediaStreamType.Audio, Index = 1, Channels = 2, IsDefault = true },
+            new MediaStream { Type = MediaStreamType.Audio, Index = 0, Channels = 2 }
         ];
-        playback.Dto.MediaSourceId = hasMediaSourceId ? source.Id : null;
-        playback.Dto.AudioStreamIndex = requestedIndex;
         playback.CacheMeasurement(source, measuredIndex);
 
-        var enableDirectPlay = await playback.Run([source], [source]);
+        var response = await playback.Run([source], true, true, audioOnly: true);
 
-        enableDirectPlay.Should().BeFalse();
-    }
-
-    [Theory]
-    [InlineData(null, false, true)]
-    [InlineData(true, false, false)]
-    [InlineData(false, true, true)]
-    public async Task PlaybackInfo_UsesExplicitQueryTranscodingFlagBeforeTheBody(
-        bool? queryFlag, bool bodyFlag, bool expectedDirectPlay)
-    {
-        using var playback = new PlaybackRequest();
-        var source = CreateAudioSource();
-        source.Id = "selected";
-        playback.Dto.EnableTranscoding = bodyFlag;
-        playback.CacheMeasurement(source, 0);
-
-        var enableDirectPlay = await playback.Run([source], [source], queryFlag);
-
-        enableDirectPlay.Should().Be(expectedDirectPlay);
+        response.MediaSources[0].SupportsDirectPlay.Should().Be(!replaced);
+        if (replaced) {
+            response.MediaSources[0].TranscodingUrl.Should().Contain("/stream.mp3?").And.NotContain("AudioCodec=");
+        }
     }
 
     private static DeviceProfile CreateProfile()
     {
         return new DeviceProfile {
-            TranscodingProfiles = [new TranscodingProfile { Type = DlnaProfileType.Video, Container = "ts" }]
+            TranscodingProfiles = [new TranscodingProfile { Type = DlnaProfileType.Video, Container = "ts", AudioCodec = "aac" }]
         };
     }
 
@@ -301,10 +216,16 @@ public sealed class ReplayGainPlaybackInfoFilterTests
         return new ReplayGainPlaybackInfoFilter(
             new LoudnessCacheStore(applicationPaths.Object, NullLogger<LoudnessCacheStore>.Instance),
             Mock.Of<ILibraryManager>(),
-            Mock.Of<IMediaSourceManager>(),
             Mock.Of<IUserManager>(),
+            Mock.Of<IDeviceManager>(),
+            Mock.Of<IMediaEncoder>(),
+            CreateEncodingHelper(),
             NullLogger<ReplayGainPlaybackInfoFilter>.Instance);
     }
+
+    private static EncodingHelper CreateEncodingHelper() => new(
+        Mock.Of<IApplicationPaths>(), Mock.Of<IMediaEncoder>(), Mock.Of<ISubtitleEncoder>(),
+        new ConfigurationBuilder().Build(), Mock.Of<MediaBrowser.Common.Configuration.IConfigurationManager>(), Mock.Of<IPathManager>());
 
     private static MediaSourceInfo CreateAudioSource()
     {
@@ -335,53 +256,75 @@ public sealed class ReplayGainPlaybackInfoFilterTests
         {
             source.Path = Path.Combine(_directory.FullName, source.Id + ".mkv");
             File.WriteAllText(source.Path, "sample");
-            var signatures = source.MediaStreams.Select(stream => new AudioStreamSignature { Index = stream.Index }).ToArray();
+            var signatures = source.MediaStreams.Where(stream => stream.Type == MediaStreamType.Audio)
+                .Select(stream => new AudioStreamSignature { Index = stream.Index, Channels = stream.Channels }).ToArray();
             _cache.Put(source.Path, FileSignature.FromFile(source.Path), signatures,
                 [new LoudnessStreamResult { StreamIndex = streamIndex, InputI = -25 }], _config.MeasurementMethod);
         }
 
-        public async Task<bool> Run(MediaSourceInfo[] sources, MediaSourceInfo[] responseSources, bool? queryEnableTranscoding = null)
+        public async Task<PlaybackInfoResponse> Run(MediaSourceInfo[] responseSources, bool encoderAvailable,
+            bool allowTranscoding, bool audioPermission = true, bool audioOnly = false)
         {
-            var item = new Video { Id = Guid.NewGuid() };
+            BaseItem item = audioOnly ? new Audio() : new Video();
+            item.Id = Guid.NewGuid();
             var user = new User("playback", "auth", "reset");
+            user.SetPermission(PermissionKind.EnableVideoPlaybackTranscoding, true);
+            user.SetPermission(PermissionKind.EnableAudioPlaybackTranscoding, audioPermission);
             var library = new Mock<ILibraryManager>();
             library.Setup(manager => manager.GetItemById<BaseItem>(item.Id, user)).Returns(item);
             var users = new Mock<IUserManager>();
             users.Setup(manager => manager.GetUserById(user.Id)).Returns(user);
-            var mediaSources = new Mock<IMediaSourceManager>();
-            mediaSources.Setup(manager => manager.GetPlaybackMediaSources(item, user, true, true, It.IsAny<CancellationToken>()))
-                .ReturnsAsync(sources);
-            mediaSources.Setup(manager => manager.GetStaticMediaSources(item, false, user)).Returns(sources);
-            var filter = new ReplayGainPlaybackInfoFilter(_cache, library.Object, mediaSources.Object, users.Object,
-                NullLogger<ReplayGainPlaybackInfoFilter>.Instance);
+            var encoder = new Mock<IMediaEncoder>();
+            encoder.Setup(service => service.CanEncodeToAudioCodec(audioOnly ? "mp3" : "aac")).Returns(encoderAvailable);
+            using var services = new ServiceCollection()
+                .AddSingleton(PlaybackInfoPlanner.Bind(typeof(Planner))!)
+                .AddScoped<Planner>()
+                .BuildServiceProvider(validateScopes: true);
+            using var scope = services.CreateScope();
+            var filter = new ReplayGainPlaybackInfoFilter(_cache, library.Object, users.Object, Mock.Of<IDeviceManager>(),
+                encoder.Object, CreateEncodingHelper(), NullLogger<ReplayGainPlaybackInfoFilter>.Instance);
 
             var context = CreatePostedContext(new Dictionary<string, object?> { ["playbackInfoDto"] = Dto }, authenticatedUserId: user.Id);
-            if (queryEnableTranscoding.HasValue) {
-                context.ActionArguments["enableTranscoding"] = queryEnableTranscoding.Value;
-            }
-
+            context.HttpContext.RequestServices = scope.ServiceProvider;
+            context.ActionArguments["enableTranscoding"] = allowTranscoding;
             context.RouteData.Values["itemId"] = item.Id;
-            var enableDirectPlay = true;
-            await filter.ExecuteAsync(context, () => {
-                context.ActionArguments.TryGetValue("enableDirectPlay", out var query);
-                enableDirectPlay = query as bool? ?? Dto.EnableDirectPlay ?? true;
-                var info = new PlaybackInfoResponse { MediaSources = responseSources };
-                return Task.FromResult(new ActionExecutedContext(context, [], context.Controller) { Result = new OkObjectResult(info) });
-            }, _config);
-
-            return enableDirectPlay;
+            var info = new PlaybackInfoResponse { MediaSources = responseSources, PlaySessionId = "session" };
+            await filter.ExecuteAsync(context, () => Task.FromResult(
+                new ActionExecutedContext(context, [], context.Controller) { Result = new OkObjectResult(info) }), _config);
+            return info;
         }
 
         public void Dispose() => _directory.Delete(true);
     }
 
+    public sealed class Planner
+    {
+        public void SetDeviceSpecificData(BaseItem item, MediaSourceInfo source, DeviceProfile profile,
+            ClaimsPrincipal principal, int? maxBitrate, long startTimeTicks, string mediaSourceId, int? audioStreamIndex,
+            int? subtitleStreamIndex, int? maxAudioChannels, string playSessionId, Guid userId, bool enableDirectPlay,
+            bool enableDirectStream, bool enableTranscoding, bool allowVideoStreamCopy, bool allowAudioStreamCopy,
+            bool alwaysBurnInSubtitleWhenTranscoding, IPAddress address)
+        {
+            source.SupportsDirectPlay = enableDirectPlay;
+            source.SupportsDirectStream = enableDirectStream;
+            source.SupportsTranscoding = enableTranscoding;
+            source.DefaultAudioStreamIndex = audioStreamIndex;
+            if (item is Audio) {
+                source.TranscodingContainer = "mp3";
+                source.TranscodingUrl = $"/audio/{item.Id}/stream.mp3?PlaySessionId={playSessionId}";
+                return;
+            }
+
+            source.TranscodingContainer = "ts";
+            source.TranscodingUrl = $"/videos/{item.Id}/stream.ts?AudioCodec=aac&AudioStreamIndex={audioStreamIndex}&StartTimeTicks={startTimeTicks}&PlaySessionId={playSessionId}";
+            source.MediaStreams[2].DeliveryUrl = "replanned";
+        }
+    }
+
     private sealed class FakePlaybackInfoDto
     {
-        public bool? EnableDirectPlay { get; set; }
-        public bool? EnableTranscoding { get; set; }
         public Guid? UserId { get; set; }
         public DeviceProfile? DeviceProfile { get; set; }
-        public string? MediaSourceId { get; set; }
-        public int? AudioStreamIndex { get; set; }
+        public long? StartTimeTicks { get; set; }
     }
 }
