@@ -41,12 +41,17 @@ public sealed class ReplayGainPlaybackInfoFilter(
 
     internal async Task ExecuteAsync(
         ActionExecutingContext context, ActionExecutionDelegate next, PluginConfiguration? config) {
+        if (config is not { Enabled: true }) {
+            await next();
+            return;
+        }
+
         // Disabling direct play has to happen before the server builds the stream info. If it is only flipped on the
         // response, the server has already planned direct play and returns a source that claims direct stream support
         // without a TranscodingUrl, so clients fall back to a progressive stream that ignores the selected audio track
         // and start position and cannot be seeked.
         var decidedBeforeExecution = false;
-        if (config is { Enabled: true } && IsPostedPlaybackInfo(context)) {
+        if (IsPostedPlaybackInfo(context)) {
             try {
                 decidedBeforeExecution = await DecideBeforeExecutionAsync(context, config);
             } catch (Exception ex) {
@@ -55,8 +60,7 @@ public sealed class ReplayGainPlaybackInfoFilter(
         }
 
         var executedContext = await next();
-        if (decidedBeforeExecution || config is not { Enabled: true } ||
-            !TryGetPlaybackInfo(executedContext.Result, out var playbackInfo)) {
+        if (decidedBeforeExecution || !TryGetPlaybackInfo(executedContext.Result, out var playbackInfo)) {
             return;
         }
 
