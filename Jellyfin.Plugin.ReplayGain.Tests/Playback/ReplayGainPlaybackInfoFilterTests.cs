@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using Jellyfin.Plugin.ReplayGain.Loudness;
 using Jellyfin.Plugin.ReplayGain.Loudnorm;
 using Jellyfin.Data.Enums;
@@ -102,6 +103,47 @@ public sealed class ReplayGainPlaybackInfoFilterTests
         ReplayGainPlaybackInfoFilter.IsPostedPlaybackInfo(context).Should().Be(expected);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void GetPlaybackUserId_WhenQueryOrBodyIdIsEmpty_UsesAuthenticatedUser(bool fromQuery)
+    {
+        var authenticatedUserId = Guid.NewGuid();
+        var arguments = new Dictionary<string, object?>();
+        var dto = new FakePlaybackInfoDto { UserId = fromQuery ? Guid.NewGuid() : Guid.Empty };
+        if (fromQuery) {
+            arguments["userId"] = Guid.Empty;
+        }
+
+        var context = CreateUserContext(authenticatedUserId, arguments, isAdministrator: true);
+
+        ReplayGainPlaybackInfoFilter.GetPlaybackUserId(context, dto).Should().Be(authenticatedUserId);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void GetPlaybackUserId_WhenRequestTargetsAnotherUser_RequiresAdministrator(bool isAdministrator)
+    {
+        var dto = new FakePlaybackInfoDto { UserId = Guid.NewGuid() };
+        var context = CreateUserContext(Guid.NewGuid(), new Dictionary<string, object?>(), isAdministrator);
+
+        ReplayGainPlaybackInfoFilter.GetPlaybackUserId(context, dto).Should().Be(isAdministrator ? dto.UserId : null);
+    }
+
+    private static ActionExecutingContext CreateUserContext(
+        Guid authenticatedUserId, Dictionary<string, object?> arguments, bool isAdministrator)
+    {
+        var claims = new List<Claim> { new("Jellyfin-UserId", authenticatedUserId.ToString()) };
+        if (isAdministrator) {
+            claims.Add(new Claim(ClaimTypes.Role, "Administrator"));
+        }
+
+        var httpContext = new DefaultHttpContext { User = new ClaimsPrincipal(new ClaimsIdentity(claims, "test")) };
+        var actionContext = new ActionContext(httpContext, new RouteData(), new ControllerActionDescriptor());
+        return new ActionExecutingContext(actionContext, [], arguments, new object());
+    }
+
     [Fact]
     public void ForceDirectPlayOff_WithoutQueryParameter_OnlyUpdatesBody()
     {
@@ -200,5 +242,6 @@ public sealed class ReplayGainPlaybackInfoFilterTests
     private sealed class FakePlaybackInfoDto
     {
         public bool? EnableDirectPlay { get; set; }
+        public Guid? UserId { get; set; }
     }
 }

@@ -32,6 +32,7 @@ public sealed class ReplayGainPlaybackInfoFilter(
     private const string PlaybackInfoController = "MediaInfo";
     private const string PostedPlaybackInfoAction = "GetPostedPlaybackInfo";
     private const string UserIdClaimType = "Jellyfin-UserId";
+    private const string AdministratorRole = "Administrator";
 
     public async Task OnActionExecutionAsync(ActionExecutingContext context, ActionExecutionDelegate next) {
         // Disabling direct play has to happen before the server builds the stream info. If it is only flipped on the
@@ -105,10 +106,9 @@ public sealed class ReplayGainPlaybackInfoFilter(
             return false;
         }
 
-        var userId = GetArgument<Guid?>(arguments, UserIdArgument) ?? GetBodyValue<Guid?>(dto, "UserId") ??
-                     GetClaimUserId(context);
-        var user = userId is { } id && id != Guid.Empty ? userManager.GetUserById(id) : null;
-        if (libraryManager.GetItemById<BaseItem>(itemId, user) is not IHasMediaSources item) {
+        var userId = GetPlaybackUserId(context, dto);
+        if (userId is null || userManager.GetUserById(userId.Value) is not { } user ||
+            libraryManager.GetItemById<BaseItem>(itemId, user) is not IHasMediaSources item) {
             return false;
         }
 
@@ -213,9 +213,16 @@ public sealed class ReplayGainPlaybackInfoFilter(
         };
     }
 
-    private static Guid? GetClaimUserId(ActionExecutingContext context) {
-        var value = context.HttpContext.User.FindFirst(UserIdClaimType)?.Value;
-        return Guid.TryParse(value, out var userId) ? userId : null;
+    internal static Guid? GetPlaybackUserId(ActionExecutingContext context, object? dto) {
+        var principal = context.HttpContext.User;
+        Guid.TryParse(principal.FindFirst(UserIdClaimType)?.Value, out var authenticatedUserId);
+        var requestedUserId = GetArgument<Guid?>(context.ActionArguments, UserIdArgument) ?? GetBodyValue<Guid?>(dto, "UserId");
+        if (requestedUserId is not { } id || id == Guid.Empty) {
+            return authenticatedUserId != Guid.Empty ? authenticatedUserId : null;
+        }
+
+        // MediaInfoController only allows administrators to request playback on behalf of another user.
+        return id == authenticatedUserId || principal.IsInRole(AdministratorRole) ? id : null;
     }
 
     private static T? GetArgument<T>(IDictionary<string, object?> arguments, string name) {
